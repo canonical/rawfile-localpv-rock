@@ -1,0 +1,39 @@
+# Temporary downstream patch for https://github.com/openebs/rawfile-localpv/issues/532
+# Drop once an upstream release ships the fix.
+
+diff --git a/rawfile/utils/rawfile.py b/rawfile/utils/rawfile.py
+index ab06659..5762519 100644
+--- a/rawfile/utils/rawfile.py
++++ b/rawfile/utils/rawfile.py
+@@ -1,5 +1,6 @@
+ import json
+ import os
++import subprocess
+ from contextlib import contextmanager
+ from enum import Enum
+ from pathlib import Path
+@@ -172,7 +173,23 @@ def attach_loop(file) -> str:
+                 run(f"blockdev --setrw {dev}")
+                 return dev
+             next_loop()
+-            run(f"losetup --direct-io=on -f {file}")
++            try:
++                run(f"losetup --direct-io=on -f {file}")
++            except subprocess.CalledProcessError as e:
++                stderr = e.stderr
++                stderr = (
++                    stderr.decode(errors="replace")
++                    if isinstance(stderr, bytes)
++                    else (stderr or "")
++                )
++                if "Invalid argument" not in stderr:
++                    raise
++                # losetup --direct-io=on fails with EINVAL on some hosts (issue #532)
++                logger.warning(
++                    "losetup --direct-io=on failed with EINVAL, retrying without direct-io",
++                    file=file,
++                )
++                run(f"losetup -f {file}")
+         except Exception as e:
+             # todo: add some jitter here?
+             last_exception = e

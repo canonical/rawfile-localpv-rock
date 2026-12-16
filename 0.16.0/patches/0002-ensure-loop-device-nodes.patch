@@ -1,0 +1,82 @@
+# Temporary downstream patch for https://github.com/openebs/rawfile-localpv/issues/533
+# Drop once an upstream release ships the fix.
+
+diff --git a/rawfile/filesystem/utils.py b/rawfile/filesystem/utils.py
+index 5ef7080..e544308 100644
+--- a/rawfile/filesystem/utils.py
++++ b/rawfile/filesystem/utils.py
+@@ -5,6 +5,18 @@ from pathlib import Path
+ from utils.commands import run
+ 
+ 
++def ensure_loop_node(device: str) -> None:
++    # /dev/loopN may be absent in containers with a static /dev (issue #533)
++    match = re.fullmatch(r"/dev/loop(\d+)", device)
++    if match is None or Path(device).exists():
++        return
++    try:
++        run(f"mknod {device} b 7 {match.group(1)}")
++    except subprocess.CalledProcessError:
++        if not Path(device).exists():
++            raise
++
++
+ def get_device_fs(device: str) -> str | None:
+     # Bypass blkid's cache (-c /dev/null): it trusts an entry for 2s after probing a
+     # device, so a loop device re-attached to another volume's image right after an
+@@ -34,4 +46,6 @@ def get_device_for_mountpoint(mountpoint: str) -> str | None:
+         return None
+     # Strip bind-mount subpath notation, "/dev/loop1[/default]" -> "/dev/loop1"
+     device = re.sub(r"\[.*\]$", "", source)
+-    return Path(device).resolve().as_posix()
++    device = Path(device).resolve().as_posix()
++    ensure_loop_node(device)
++    return device
+diff --git a/rawfile/utils/rawfile.py b/rawfile/utils/rawfile.py
+index 5762519..597b128 100644
+--- a/rawfile/utils/rawfile.py
++++ b/rawfile/utils/rawfile.py
+@@ -8,6 +8,7 @@ from typing import Any
+ 
+ from config import config
+ from consts import D_PERMS, F_PERMS, OWNER_UMASK
++from filesystem.utils import ensure_loop_node
+ 
+ from utils.commands import run
+ from utils.errors import LoopDeviceAttachError, UnknownFileTypeError
+@@ -142,6 +143,23 @@ def fallocate(img_file, size):
+ 
+ 
+ def attached_loops(file: str) -> list[str]:
++    # losetup -j reports nothing when /dev/loopN is missing from a static /dev,
++    # so ensure the node exists for loops whose backing file matches (issue #533)
++    target = Path(file)
++    sys_block = Path("/sys/block")
++    if sys_block.is_dir():
++        for loop_dir in sys_block.glob("loop*"):
++            try:
++                backing = (loop_dir / "loop" / "backing_file").read_text().strip()
++            except OSError:
++                continue
++            if backing.endswith(" (deleted)"):
++                backing = backing[: -len(" (deleted)")]
++            if backing == target.as_posix() or (
++                Path(backing).parent.name,
++                Path(backing).name,
++            ) == (target.parent.name, target.name):
++                ensure_loop_node(f"/dev/{loop_dir.name}")
+     out = run(f"losetup -j {file}", capture_output=True, log=False).stdout.decode()
+     lines = out.splitlines()
+     devs = [line.split(":", 1)[0] for line in lines]
+@@ -151,10 +169,7 @@ def attach_loop(file) -> str:
+ def attach_loop(file) -> str:
+     def next_loop():
+         loop_file = run("losetup -f", capture_output=True).stdout.decode().strip()
+-        if not Path(loop_file).exists():
+-            pfx_len = len("/dev/loop")
+-            loop_dev_id = loop_file[pfx_len:]
+-            run(f"mknod {loop_file} b 7 {loop_dev_id}")
++        ensure_loop_node(loop_file)
+         return loop_file
+ 
+     # if multiple pods are getting staged at the same time, and there's not enough loop nodes, then we
