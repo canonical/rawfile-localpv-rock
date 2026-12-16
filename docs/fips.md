@@ -1,81 +1,60 @@
 # Rawfile LocalPV FIPS compliance analysis
 
-This covers the `0.8.3` rock, which builds on `ubuntu@22.04` from the [canonical/rawfile-localpv](https://github.com/canonical/rawfile-localpv) fork.
+This document summarizes the [FIPS 140-3] compliance status of the Rawfile LocalPV rocks, covering their OpenSSL linkage, non-cryptographic hashing, and build requirements. Both rocks build the same way (see [Building in FIPS mode](#building-in-fips-mode)).
 
-The following document summarizes the current state of [FIPS 140-3] compliance for Rawfile LocalPV, focusing on its cryptographic components and build requirements. This overview is intended to guide users and developers in understanding the compliance status and necessary steps for achieving FIPS mode operation.
-
-> **Note:** As of now, pebble is not built in a FIPS-compliant way. This document will be updated once it is.
+> **Note:** Pebble is not built in a FIPS-compliant way yet. Update this document once it is.
 
 ## Abbreviations
 
-This document uses a set of abbreviations which are explained below:
+- **Federal Information Processing Standards (FIPS)**: U.S. government standards for cryptographic modules.
 
-- **Federal Information Processing Standards (FIPS)**: A set of standards for cryptographic modules published by the U.S. government.
+## 0.16.0
 
-## FIPS Compliance Status
+The rock builds on `ubuntu@24.04` (`noble`) and stages Ubuntu Pro's `openssl-fips-module-3` and `openssl` packages (OpenSSL 3.0.13, NIST `#5115`). Python 3.12's `_ssl` extension links dynamically against this FIPS-validated `libssl.so.3` and `libcrypto.so.3`, covering Kubernetes API TLS traffic.
 
-Python normally links against the OpenSSL library provided by its execution environment 
-(for example, a ROCK). In a FIPS-enabled environment, any cryptographic operations that rely 
-on this OpenSSL library are automatically FIPS-compliant. However, Python also includes 
-certain **built-in** (not relying on OpenSSL) hashing algorithms—such as MD5—that are 
-**not** FIPS-compliant. Compiling Python with the `--without-builtin-hashlib-hashes` option 
-removes these non-compliant built-ins.
+Rawfile LocalPV computes MD5 digests in `rawfile/utils/task_manager.py` (`TaskManager.hash_task_info`) purely as deterministic non-cryptographic task identifiers. That call sets `usedforsecurity=False` (shipped in upstream `v0.16.0`, commit `a3184aa8`) so it continues to run under OpenSSL 3 FIPS mode without raising `ValueError`. No other non-FIPS built-in hashes are used.
 
-Rawfile LocalPV does not use any of Python’s non-FIPS-compliant built-in hashing algorithms, 
-and the ROCK includes a FIPS-compliant OpenSSL library. Therefore, Rawfile LocalPV is 
-FIPS-compliant.
-
-In order to confirm Python is referencing the host's OpenSSL, you can run the following command:
+To verify that Python links to the rock's OpenSSL shared libraries, run inside the container:
 
 ```bash
-python3 -c 'import _ssl; print(_ssl.__file__)'
+python3 -c 'import _ssl, ssl; print(_ssl.__file__, ssl.OPENSSL_VERSION)'
 ```
 
-You will see something like `/usr/lib/python3.13/lib-dynload/_ssl.cpython-313-x86_64-linux-gnu.so`. Run `ldd` and look for `libssl.so` and `libcrypto.so`:
+The `_ssl` module resolves to `/usr/lib/python3.12/lib-dynload/_ssl.cpython-312-<arch>-linux-gnu.so` and links against `/usr/lib/<arch>-linux-gnu/libssl.so.3` and `libcrypto.so.3`.
 
-```bash
-ldd /usr/lib/python3.13/lib-dynload/_ssl.cpython-313-x86_64-linux-gnu.so | grep -E 'libssl|libcrypto'
-```
+## 0.8.3
 
-You should see something like:
+The rock builds on `ubuntu@22.04` (`jammy`) from the [canonical/rawfile-localpv](https://github.com/canonical/rawfile-localpv) fork and stages the same `openssl-fips-module-3` and `openssl` packages. Python 3.10's `_ssl` extension links against them the same way, and Rawfile LocalPV 0.8.3 doesn't use any of Python's non-FIPS built-in hashes.
 
-```
-libssl.so.3 => /lib/x86_64-linux-gnu/libssl.so.3 (0x000075b68a51f000)
-libcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x000075b689e00000)
-```
+## Building in FIPS mode
 
-**NOTE**: This ROCK is bundled with a FIPS-validated OpenSSL library which is 
-described in the ROCK manifest (see [this discourse post]).
+The rocks stage the FIPS OpenSSL packages directly in `rockcraft.yaml` (see [this discourse post]):
+
 ```yaml
-...
 parts:
   openssl:
     plugin: nil
     stage-packages:
       - openssl-fips-module-3
       - openssl
-...
 ```
 
-### Required Build Modifications
+Prerequisites:
 
-To build Rawfile LocalPV in FIPS-compliant mode:
+- A `rockcraft` version supporting Ubuntu Pro services (see [this discourse post]).
+- Ubuntu Pro attached on the builder with `fips-updates` enabled (handled automatically in CI via `canonical/k8s-workflows`).
 
-**Prerequisites**:
-
-- a `rockcraft` version that allows building with Ubuntu Pro services (refer to [this discourse post]).
-
-**Building the Image**:
-
-Use the following command to build the image:
+Build command:
 
 ```bash
 sudo rockcraft pack --pro=fips-updates
 ```
 
-### Future work
+## Future work
 
-* Using a custom Python build without the built-in hashes, and possibly linked to a static FIPS-compliant OpenSSL. 
+- Build `grpcio` with `GRPC_PYTHON_BUILD_SYSTEM_OPENSSL=1` against system `libssl-dev` if full gRPC OpenSSL linkage is required (currently Rawfile's CSI socket is local Unix and internal gRPC uses plaintext token auth, while TLS uses Python `_ssl`).
+- Move the 0.16.0 `build-base` to `ubuntu@26.04` with native Python 3.14 once Ubuntu Pro `fips-updates` ships for Resolute.
+- Use a custom Python build configured with `--without-builtin-hashlib-hashes` if stricter runtime enforcement is required.
 
 <!-- LINKS -->
 

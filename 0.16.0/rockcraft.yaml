@@ -1,0 +1,139 @@
+# Metadata section
+
+name: rawfile-localpv
+summary: RawFilePV
+description: Kubernetes LocalPVs on Steroids
+version: "0.16.0"
+license: Apache-2.0
+
+base: bare
+build-base: ubuntu@24.04
+platforms:
+  amd64:
+  arm64:
+
+environment:
+  PEBBLE_VERBOSE: "1"
+  PYTHONUNBUFFERED: "1"
+  PROVISIONER_VERSION: "0.16.0"
+
+entrypoint-service: rawfile
+services:
+  rawfile:
+    override: replace
+    command: python3 -m rawfile [ csi-driver ]
+    startup: enabled
+    on-success: shutdown
+    on-failure: shutdown
+    working-dir: /rawfile
+
+parts:
+  # FIPS OpenSSL from Ubuntu Pro (built with --pro=fips-updates).
+  openssl:
+    plugin: nil
+    stage-packages:
+      - openssl-fips-module-3
+      - openssl
+  # Kept separate from rawfile-deps because bash depends on base-files, which
+  # unpacks usrmerge symlinks into $CRAFT_PART_INSTALL before python -m venv runs.
+  runtime-deps:
+    plugin: nil
+    stage-packages:
+      - bash
+      - btrfs-progs
+      - ca-certificates
+      - coreutils
+      - dash
+      - e2fsprogs
+      - mount
+      - util-linux
+      - xfsprogs
+  rawfile-deps:
+    plugin: python
+    source: .
+    build-packages:
+      - build-essential
+      - python3-dev
+    build-environment:
+      - PIP_NO_CACHE_DIR: "1"
+    python-requirements:
+      - ./requirements.txt
+    stage-packages:
+      - python3-venv
+    override-build: |-
+      set -eu
+      craftctl default
+      # Relocate venv bin/ and lib/ under usr/ so top-level entries do not collide
+      # with Ubuntu 24.04 usrmerge symlinks from base-files and usr-merge.
+      rm -f "${CRAFT_PART_INSTALL}/bin/python" \
+            "${CRAFT_PART_INSTALL}/bin/python3" \
+            "${CRAFT_PART_INSTALL}/bin/python3.12" \
+            "${CRAFT_PART_INSTALL}/bin/pip"* \
+            "${CRAFT_PART_INSTALL}/bin/activate"*
+      mkdir -p "${CRAFT_PART_INSTALL}/usr/bin" "${CRAFT_PART_INSTALL}/usr/lib"
+      cp -a "${CRAFT_PART_INSTALL}/bin/." "${CRAFT_PART_INSTALL}/usr/bin/"
+      rm -rf "${CRAFT_PART_INSTALL}/bin"
+      cp -a "${CRAFT_PART_INSTALL}/lib/." "${CRAFT_PART_INSTALL}/usr/lib/"
+      rm -rf "${CRAFT_PART_INSTALL}/lib" "${CRAFT_PART_INSTALL}/include"
+      rm -f "${CRAFT_PART_INSTALL}/lib64"
+  rawfile:
+    after: [rawfile-deps]
+    plugin: nil
+    source: https://github.com/openebs/rawfile-localpv.git
+    source-type: git
+    source-tag: v0.16.0
+    source-depth: 1
+    source-subdir: rawfile
+    build-packages:
+      - build-essential
+      - python3-dev
+      - python3-pip
+      - python3-setuptools
+    override-build: |-
+      set -eu
+      mkdir -p "${CRAFT_PART_INSTALL}/rawfile"
+      cp -a . "${CRAFT_PART_INSTALL}/rawfile/"
+      rm -rf "${CRAFT_PART_INSTALL}/rawfile/tests"
+      # Build-only protobuf codegen dependency; keep outside CRAFT_PART_INSTALL.
+      /usr/bin/python3 -m pip install --no-cache-dir --no-deps --break-system-packages \
+        --target "${CRAFT_PART_BUILD}/grpc-tools" "grpcio-tools==1.85.3"
+      export PYTHONPATH="${CRAFT_PART_BUILD}/grpc-tools:${CRAFT_STAGE}/usr/lib/python3.12/site-packages"
+      cd "${CRAFT_PART_INSTALL}/rawfile"
+      python3 -m grpc_tools.protoc \
+        --proto_path=protos/ \
+        protos/csi.proto \
+        --grpc_python_out=csi/ \
+        --python_out=csi/ \
+        --pyi_out=csi/
+      python3 -m grpc_tools.protoc \
+        --proto_path=protos/ \
+        protos/internal.proto \
+        --grpc_python_out=internal/ \
+        --python_out=internal/ \
+        --pyi_out=internal/
+      # Re-export PYTHONPATH without grpc-tools for the cffi fallocate build,
+      # which only needs cffi (shipped, staged by rawfile-deps).
+      export PYTHONPATH="${CRAFT_STAGE}/usr/lib/python3.12/site-packages"
+      python3 utils/fallocate/build.py
+      rm -rf _fallocate.c _fallocate.o build
+      find "${CRAFT_PART_INSTALL}/rawfile" -name '__pycache__' -type d -exec rm -rf {} +
+  # Merge pre-usrmerge top-level dirs from stage-packages (e.g. btrfs-progs,
+  # xfsprogs) into usr/* and restore usrmerge symlinks in base: bare.
+  usr-merge:
+    plugin: nil
+    after: [openssl, runtime-deps, rawfile]
+    override-prime: |
+      set -eu
+      craftctl default
+      for dir in bin sbin lib; do
+        if [ -d "${CRAFT_PRIME}/${dir}" ] && [ ! -L "${CRAFT_PRIME}/${dir}" ]; then
+          rm -f "${CRAFT_PRIME}/${dir}/${dir}"
+          mkdir -p "${CRAFT_PRIME}/usr/${dir}"
+          cp -a "${CRAFT_PRIME}/${dir}/." "${CRAFT_PRIME}/usr/${dir}/"
+          rm -rf "${CRAFT_PRIME}/${dir}"
+        fi
+        [ -L "${CRAFT_PRIME}/${dir}" ] || ln -s "usr/${dir}" "${CRAFT_PRIME}/${dir}"
+      done
+      if [ "${CRAFT_ARCH_BUILD_FOR}" = "amd64" ]; then
+        [ -L "${CRAFT_PRIME}/lib64" ] || ln -s usr/lib64 "${CRAFT_PRIME}/lib64"
+      fi
